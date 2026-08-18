@@ -23,3 +23,6 @@ __pycache__/
 apidemo_readme及相关图片/
 rag_api的readme及图片/
 物联网知识库问答系统_readme和相关图片/
+
+#接口调试文件
+api_demo.py
