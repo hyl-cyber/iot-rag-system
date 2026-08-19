@@ -10,7 +10,7 @@ from openai import OpenAI
 import os
 
 # ========== 全局配置（需自行修改密钥） ==========
-API_KEY = "填写你的api key"
+API_KEY = "填入你的api key"
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DB_PATH = "./iot_rag_db"
 COLLECTION_NAME = "iot_rag_db"
@@ -38,19 +38,22 @@ class DashScopeEmbedding(Embeddings):
         return res_json["output"]["embeddings"][0]["embedding"]
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        resp = requests.post(
-            self.url,
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json={
-                "model": self.model,
-                "input": {"texts": texts}
-            }
-        )
-        res_json = resp.json()
-        if res_json.get("output") is None:
-            raise Exception(f"向量接口异常：{res_json}")
-        emb_list = sorted(res_json["output"]["embeddings"], key=lambda x: x["text_index"])
-        return [item["embedding"] for item in emb_list]
+        emb_result = []
+        # 逐条调用接口，和构建脚本逻辑完全保持一致
+        for text in texts:
+            resp = requests.post(
+                self.url,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "input": {"texts": [text]}
+                }
+            )
+            res_json = resp.json()
+            if res_json.get("output") is None:
+                raise Exception(f"向量接口异常：{res_json}")
+            emb_result.append(res_json["output"]["embeddings"][0]["embedding"])
+        return emb_result
 
 # 新的向量实例
 embeddings = DashScopeEmbedding(api_key=API_KEY, model_name="text-embedding-v3")
@@ -96,6 +99,11 @@ def rag_answer(question, top_k):
     db = get_vector_db()
     # 相似度检索知识库片段
     docs = db.similarity_search(question, k=top_k)
+    # =========新增打印调试========
+    print("====检索到的文档数量：", len(docs))
+    for d in docs:
+        print(d.page_content)
+    # =============================
 
     # 拼接参考上下文、记录来源片段
     context = ""
