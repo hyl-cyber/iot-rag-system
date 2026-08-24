@@ -1,16 +1,56 @@
+print("=====✅ RAG完整业务代码已加载 =====")
+
 from typing import List
 import requests
 from langchain_core.embeddings import Embeddings
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, Field
 from langchain_chroma import Chroma
 from openai import OpenAI
 import os
+from fastapi.responses import JSONResponse
 
-# ========== 全局配置（需自行修改密钥） ==========
-API_KEY = "填入你的api key"
+# =====================【计时装饰器】=====================
+import time
+from functools import wraps
+
+def calc_time(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        start = time.time()
+        result = func(*args, **kwargs)
+        end = time.time()
+        print(f"函数 {func.__name__} 执行耗时：{end-start:.4f}秒")
+        return result
+    return wrapper
+# =========================================================
+
+app = FastAPI(title="物联网知识库RAG系统", version="1.0")
+
+# 1 参数校验异常处理器（顺序不能调换）
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={
+            "code": 422,
+            "msg": "请求参数校验失败",
+            "detail": exc.errors()
+        }
+    )
+
+# 2 通用兜底异常
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    return JSONResponse(
+        status_code=500,
+        content={"code": 500, "msg": f"服务器异常：{str(exc)}"}
+    )
+
+# ========== 全局配置【重中之重处理API_KEY】 ==========
+API_KEY = "输入你的API的key"
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DB_PATH = "./iot_rag_db"
 COLLECTION_NAME = "iot_rag_db"
@@ -19,7 +59,7 @@ COLLECTION_NAME = "iot_rag_db"
 # ========== 自定义通义向量Embedding ==========
 class DashScopeEmbedding(Embeddings):
     def __init__(self, api_key: str, model_name: str = "text-embedding-v3"):
-        self.api_key = api_key
+        self.api_key = api_key.strip()  # strip自动去除首尾空格换行！防御复制多出来的换行空格
         self.model = model_name
         self.url = "https://dashscope.aliyuncs.com/api/v1/services/embeddings/text-embedding/text-embedding"
 
@@ -39,7 +79,6 @@ class DashScopeEmbedding(Embeddings):
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         emb_result = []
-        # 逐条调用接口，和构建脚本逻辑完全保持一致
         for text in texts:
             resp = requests.post(
                 self.url,
@@ -55,26 +94,12 @@ class DashScopeEmbedding(Embeddings):
             emb_result.append(res_json["output"]["embeddings"][0]["embedding"])
         return emb_result
 
-# 新的向量实例
-embeddings = DashScopeEmbedding(api_key=API_KEY, model_name="text-embedding-v3")
 
-
-# ========== 初始化服务与AI模型 ==========
-app = FastAPI(title="物联网知识库RAG系统", version="1.0")
-
-
-# 初始化大模型客户端
-llm_client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
-
-
-# ========== 自定义请求、响应数据模型（参数自动校验） ==========
-# 问答请求模型
+# ========== 请求响应模型 ==========
 class QARequest(BaseModel):
-    question: str
-    top_k: int = 3
+    question: str = Field(..., max_length=2000, description="用户提问，最长2000字符")
+    top_k: int = Field(default=3, gt=0, description="检索分片数量，必须大于0")
 
-
-# 问答响应模型（统一返回格式）
 class QAResponse(BaseModel):
     code: int
     question: str
@@ -83,8 +108,8 @@ class QAResponse(BaseModel):
 
 
 # ========== 内部工具函数 ==========
-# 加载本地向量知识库
 def get_vector_db():
+    embeddings = DashScopeEmbedding(api_key=API_KEY, model_name="text-embedding-v3")
     if not os.path.exists(DB_PATH):
         raise HTTPException(status_code=500, detail="知识库未初始化，请先构建向量库")
     return Chroma(
@@ -93,26 +118,20 @@ def get_vector_db():
         collection_name=COLLECTION_NAME
     )
 
-
-# RAG检索+大模型问答核心逻辑
+@calc_time
 def rag_answer(question, top_k):
     db = get_vector_db()
-    # 相似度检索知识库片段
     docs = db.similarity_search(question, k=top_k)
-    # =========新增打印调试========
     print("====检索到的文档数量：", len(docs))
     for d in docs:
         print(d.page_content)
-    # =============================
 
-    # 拼接参考上下文、记录来源片段
     context = ""
     sources = []
     for i, doc in enumerate(docs):
         context += f"【资料{i + 1}】{doc.page_content}\n\n"
         sources.append(f"片段{i + 1}")
 
-    # 约束性Prompt（严格限定知识库回答，禁止编造）
     prompt = """你是专业物联网知识库助手，仅根据参考资料回答问题。
 规则：
 1. 严格基于资料内容，禁止编造任何信息
@@ -125,8 +144,7 @@ def rag_answer(question, top_k):
 用户问题：{question}
 回答："""
     prompt = prompt.format(context=context, question=question)
-
-    # 调用通义千问模型生成回答
+    llm_client = OpenAI(api_key=API_KEY.strip(), base_url=BASE_URL)
     resp = llm_client.chat.completions.create(
         model="qwen-turbo",
         temperature=0.2,
@@ -137,7 +155,6 @@ def rag_answer(question, top_k):
 
 
 # ========== 业务接口路由 ==========
-# 核心问答接口
 @app.post("/api/qa", response_model=QAResponse, summary="知识库问答核心接口")
 def qa_interface(req: QARequest):
     try:
@@ -151,15 +168,11 @@ def qa_interface(req: QARequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"问答服务执行失败：{str(e)}")
 
-
-# 服务健康检查接口
 @app.get("/api/health", summary="服务健康检查接口")
 def health_check():
     return {"status": "ok", "message": "RAG问答服务运行正常"}
 
 
-# 本地直接启动入口
 if __name__ == "__main__":
     import uvicorn
-
     uvicorn.run("rag_api:app", host="127.0.0.1", port=8000, reload=True)
